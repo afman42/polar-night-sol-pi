@@ -10,20 +10,24 @@ import { runBars, BPS, type BarsState, type Batch, type OrderInput } from './ven
 // ---------------------------------------------------------------- tunables
 
 /** Lookback lengths, in bars, of the momentum legs. */
-const LOOKBACKS = [3, 8, 20] as const;
+const LOOKBACKS = [4, 12, 24] as const;
 /** Weights of the legs; shorter legs react faster, the long leg filters noise. */
-const WEIGHTS = [0.45, 0.35, 0.2] as const;
+const WEIGHTS = [0.5, 0.3, 0.2] as const;
 /** Bars used for the volatility estimate (population stdev of one-bar log returns). */
 const VOL_WINDOW = 20;
-/** Emergency exit when the 6-bar log return drops below ln(0.965) (~ -3.5%) and momentum is negative. */
+/** Emergency exit when the 6-bar log return drops below ln(0.96) (~ -4%) and momentum is negative. */
 const EXIT_LOOKBACK = 6;
-const EXIT_LOG_RETURN = Math.log(0.965);
+const EXIT_LOG_RETURN = Math.log(0.96);
 /** Hard stop: a 6-bar log return below ln(0.94) (~ -6%) exits whatever the score says. */
 const HARD_EXIT_LOG_RETURN = Math.log(0.94);
 /** Rebalance cadence, in batches. */
-const REBALANCE_EVERY = 3;
+const REBALANCE_EVERY = 6;
 /** Hard ceiling on concurrent positions, independent of the harness caps. */
-const MAX_SLOTS = 3;
+const MAX_SLOTS = 2;
+/** Minimum score a symbol needs to enter, or stay in, the target: weak signals are not worth the fees. */
+const MIN_SCORE = 0.4;
+/** Bars a position is held before a non-emergency rebalance may sell it. */
+const MIN_HOLD_BARS = 6;
 /** Ceiling on a single buy as a fraction of cash, so one symbol never eats the whole book. */
 const MAX_BUY_FRACTION = 0.4;
 /** Slippage tolerance on every order. */
@@ -148,8 +152,9 @@ function onBatch(state: BarsState, _batch: Batch): OrderInput[] {
     sellsSent.add(symbol);
   };
 
-  // 1. Emergency exits run on every tradable batch, not just rebalances: a -3.5% slide with negative
-  //    momentum is the one case where waiting up to three bars for the next rebalance can sink equity.
+  // 1. Emergency exits run on every tradable batch, not just rebalances: a -4% slide with negative
+  //    momentum (or a -6% slide whatever the score) is the one case where waiting for the next
+  //    rebalance can sink equity.
   for (const symbol of state.positions.keys()) {
     if (emergencyExit(symbol)) sell(symbol);
   }
@@ -183,16 +188,16 @@ function onBatch(state: BarsState, _batch: Batch): OrderInput[] {
   const target: string[] = [];
   for (const e of ranked) {
     if (target.length >= slots) break;
-    // Only positive momentum, and only when the 8-bar trend agrees: a symbol whose short leg is up but
-    // whose medium trend is down is a bounce, not an uptrend. Hysteresis (below) still protects held names.
-    if (e.s > 0 && trendQualityOk(e.symbol)) target.push(e.symbol);
+    // Only scores above MIN_SCORE, and only when the 8-bar trend agrees: a symbol whose short leg is up
+    // but whose medium trend is down is a bounce, not an uptrend. Hysteresis (below) still protects held names.
+    if (e.s > MIN_SCORE && trendQualityOk(e.symbol)) target.push(e.symbol);
   }
 
   // Hysteresis: a held symbol ranked just outside the cut stays, so a position is not churned by noise
-  // around the rank boundary (each round trip pays fees and slippage). It replaces the weakest
-  // non-held member when the target is full.
+  // around the rank boundary (each round trip pays fees and slippage). It still needs a score above
+  // MIN_SCORE, and replaces the weakest non-held member when the target is full.
   for (const e of ranked.slice(0, slots + 1)) {
-    if (!state.positions.has(e.symbol) || e.s <= 0 || target.includes(e.symbol)) continue;
+    if (!state.positions.has(e.symbol) || e.s <= MIN_SCORE || target.includes(e.symbol)) continue;
     if (target.length < slots) {
       target.push(e.symbol);
     } else {
@@ -207,13 +212,13 @@ function onBatch(state: BarsState, _batch: Batch): OrderInput[] {
     }
   }
 
-  // 4. Exit everything not in the target. Guard: never sell a position bought in the immediately
-  //    preceding batch (seq - boughtSeq < 2) unless it is an emergency exit: the fill may not have
-  //    settled into the account yet, and a buy-then-sell flip-flop only burns fees.
+  // 4. Exit everything not in the target. Guard: a position is held at least MIN_HOLD_BARS bars before a
+  //    non-emergency sell (seq - boughtSeq < MIN_HOLD_BARS), because a fresh fill may not have settled into
+  //    the account yet and a buy-then-sell flip-flop only burns fees. Emergency exits bypass the guard.
   for (const symbol of state.positions.keys()) {
     if (target.includes(symbol) || sellsSent.has(symbol)) continue;
     const seq = boughtSeq.get(symbol);
-    if (seq !== undefined && state.seq - seq < 2) continue;
+    if (seq !== undefined && state.seq - seq < MIN_HOLD_BARS) continue;
     sell(symbol);
   }
 
