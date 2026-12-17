@@ -15,9 +15,11 @@ const LOOKBACKS = [3, 8, 20] as const;
 const WEIGHTS = [0.45, 0.35, 0.2] as const;
 /** Bars used for the volatility estimate (population stdev of one-bar log returns). */
 const VOL_WINDOW = 20;
-/** Emergency exit when the 6-bar log return drops below ln(0.965) (~ -3.5%). */
+/** Emergency exit when the 6-bar log return drops below ln(0.965) (~ -3.5%) and momentum is negative. */
 const EXIT_LOOKBACK = 6;
 const EXIT_LOG_RETURN = Math.log(0.965);
+/** Hard stop: a 6-bar log return below ln(0.94) (~ -6%) exits whatever the score says. */
+const HARD_EXIT_LOG_RETURN = Math.log(0.94);
 /** Rebalance cadence, in batches. */
 const REBALANCE_EVERY = 3;
 /** Hard ceiling on concurrent positions, independent of the harness caps. */
@@ -112,8 +114,12 @@ function emergencyExit(symbol: string): boolean {
   const h = history.get(symbol);
   if (h === undefined) return false;
   const ret = logReturn(h, EXIT_LOOKBACK);
+  if (ret === null) return false;
+  // A -6% six-bar slide is a stop-loss on its own: a sharp drop can leave the score positive (a bounce
+  // inside the lookback windows), and holding through it costs more than re-entering later does.
+  if (ret < HARD_EXIT_LOG_RETURN) return true;
   const s = score(symbol);
-  return ret !== null && ret < EXIT_LOG_RETURN && s !== null && s < 0;
+  return ret < EXIT_LOG_RETURN && s !== null && s < 0;
 }
 
 // ---------------------------------------------------------------- strategy
